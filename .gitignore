@@ -1,0 +1,28 @@
+# Bytecode
+__pycache__/
+*.pyc
+
+# Calibration images (large)
+data/calib/
+
+# Output data (large generated files)
+outputs/
+
+# Videos (large binaries)
+*.avi
+*.mp4
+*.mov
+
+# Claude Code local config
+.claude/
+
+# IDE
+.vscode/
+.idea/
+
+# Conda
+*.egg-info/
+
+# OS
+.DS_Store
+Thumbs.db
