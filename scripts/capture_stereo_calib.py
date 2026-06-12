@@ -1,66 +1,28 @@
 #!/usr/bin/env python3
 """
-双相机棋盘格采集工具
-- 自动检测可用摄像头，选两台用于双目采集
-- 左右并排显示双路画面
-- 按 's' 保存同步图片对到 data/calib/stereo/cam0/ 和 data/calib/stereo/cam1/
+双相机棋盘格采集工具 — 实时显示棋盘格角点检测。
+
+- 左右并排显示双路画面，叠加棋盘格检测结果
+- 按 's' 保存同步图片对到 data/calib/stereo/cam1/ 和 data/calib/stereo/cam2/
 - 按 'q' 退出
+
+示例：
+  conda run -n track_hand python -s scripts/capture_stereo_calib.py --cam1 2 --cam2 3
 """
 
+import argparse
 import cv2
 import numpy as np
-import subprocess
-import re
-import os
 import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-CAM0_DIR = PROJECT_ROOT / "data" / "calib" / "stereo" / "cam1"
-CAM1_DIR = PROJECT_ROOT / "data" / "calib" / "stereo" / "cam2"
-
-
-def detect_cameras():
-    """用 v4l2-ctl 检测所有可用摄像头的 capture 节点"""
-    available = []
-    try:
-        result = subprocess.run(
-            ["v4l2-ctl", "--list-devices"], capture_output=True, text=True
-        )
-        lines = result.stdout.split("\n")
-        current_name = None
-        for line in lines:
-            line = line.strip()
-            if not line or line.startswith("Cannot"):
-                continue
-            if "/dev/video" not in line:
-                current_name = line.rstrip(":")
-            else:
-                match = re.search(r"/dev/video(\d+)", line)
-                if match and current_name:
-                    idx = int(match.group(1))
-                    fmt_check = subprocess.run(
-                        ["v4l2-ctl", "-d", str(idx), "--list-formats"],
-                        capture_output=True, text=True,
-                    )
-                    if "MJPG" in fmt_check.stdout or "YUYV" in fmt_check.stdout:
-                        if not any(c["index"] == idx for c in available):
-                            available.append(
-                                {"index": idx, "name": current_name.strip()}
-                            )
-    except FileNotFoundError:
-        for idx in range(8):
-            cap = cv2.VideoCapture(idx)
-            if cap.isOpened():
-                ret, frame = cap.read()
-                if ret and frame is not None and frame.size > 0:
-                    available.append({"index": idx, "name": f"Camera {idx}"})
-            cap.release()
-    return available
+DEFAULT_CAM1_DIR = PROJECT_ROOT / "data" / "calib" / "stereo" / "cam1"
+DEFAULT_CAM2_DIR = PROJECT_ROOT / "data" / "calib" / "stereo" / "cam2"
+PATTERN_SIZE = (10, 7)
 
 
 def open_camera(index, width=640, height=480):
-    """打开摄像头并设置分辨率"""
     cap = cv2.VideoCapture(index)
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
@@ -74,90 +36,124 @@ def open_camera(index, width=640, height=480):
     return cap
 
 
+def next_count(out_dir):
+    existing = {p.stem for p in out_dir.glob("*.png")}
+    cnt = 0
+    while f"{cnt:04d}" in existing:
+        cnt += 1
+    return cnt
+
+
+def parse_pattern_size(value):
+    cols, rows = [int(x.strip()) for x in value.split(",")]
+    if cols <= 1 or rows <= 1:
+        raise argparse.ArgumentTypeError("内角点数量必须大于 1")
+    return cols, rows
+
+
+def find_and_draw_corners(frame, pattern_size):
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    flags = cv2.CALIB_CB_ADAPTIVE_THRESH + cv2.CALIB_CB_NORMALIZE_IMAGE
+    found, corners = cv2.findChessboardCorners(gray, pattern_size, flags)
+    if not found and hasattr(cv2, "findChessboardCornersSB"):
+        found, corners = cv2.findChessboardCornersSB(gray, pattern_size)
+
+    out = frame.copy()
+    if found:
+        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001)
+        corners = cv2.cornerSubPix(gray, corners, (11, 11), (-1, -1), criteria)
+        cv2.drawChessboardCorners(out, pattern_size, corners, found)
+    return found, out
+
+
 def main():
-    cameras = detect_cameras()
-    if len(cameras) < 2:
-        print(f"错误: 至少需要 2 个摄像头，当前检测到 {len(cameras)} 个")
-        for c in cameras:
-            print(f"  /dev/video{c['index']} -> {c['name']}")
-        return
+    parser = argparse.ArgumentParser(description="双相机棋盘格同步采集")
+    parser.add_argument("--cam1", type=int, required=True, help="cam1 (base) 摄像头编号")
+    parser.add_argument("--cam2", type=int, required=True, help="cam2 摄像头编号")
+    parser.add_argument("--cam1_dir", type=Path, default=DEFAULT_CAM1_DIR,
+                        help="cam1 图片保存目录")
+    parser.add_argument("--cam2_dir", type=Path, default=DEFAULT_CAM2_DIR,
+                        help="cam2 图片保存目录")
+    parser.add_argument("--width", type=int, default=640)
+    parser.add_argument("--height", type=int, default=480)
+    parser.add_argument("--pattern_size", type=parse_pattern_size, default=PATTERN_SIZE,
+                        help=f"内角点 cols,rows，默认 {PATTERN_SIZE[0]},{PATTERN_SIZE[1]}")
+    args = parser.parse_args()
 
-    print("检测到的摄像头:")
-    for i, c in enumerate(cameras):
-        print(f"  [{i}] /dev/video{c['index']} -> {c['name']}")
+    idx1, idx2 = args.cam1, args.cam2
+    cam1_dir = args.cam1_dir
+    cam2_dir = args.cam2_dir
 
-    # 默认选前两个
-    if len(cameras) == 2:
-        sel = [0, 1]
-    else:
-        sel = [0, 1]
-        print(f"\n共 {len(cameras)} 个摄像头，默认使用前两个。")
-        print("如需更换，修改脚本中 selected_indices 变量\n")
+    print(f"cam1 (base): /dev/video{idx1}")
+    print(f"cam2:        /dev/video{idx2}")
+    print(f"棋盘格内角点: {args.pattern_size}")
+    print(f"\n图片保存路径: {cam1_dir} / {cam2_dir}")
+    print("操作: [s] 保存一对图片  [q] 退出")
+    print("绿色角点线 = 检测到棋盘格; 红色 CAM1/CAM2 = 那路没检测到\n")
 
-    cam0_info = cameras[sel[0]]
-    cam1_info = cameras[sel[1]]
+    cap1 = open_camera(idx1, args.width, args.height)
+    cap2 = open_camera(idx2, args.width, args.height)
 
-    idx0, idx1 = cam0_info["index"], cam1_info["index"]
-    print(f"左 (cam0): /dev/video{idx0}  {cam0_info['name']}")
-    print(f"右 (cam1): /dev/video{idx1}  {cam1_info['name']}")
-    print(f"\n图片保存路径: {CAM0_DIR} / {CAM1_DIR}")
-    print("操作: [s] 保存一对图片  [q] 退出\n")
-
-    cap0 = open_camera(idx0)
-    cap1 = open_camera(idx1)
-
-    if cap0 is None:
-        print(f"错误: 无法打开摄像头 /dev/video{idx0}")
-        if cap1:
-            cap1.release()
-        return
     if cap1 is None:
         print(f"错误: 无法打开摄像头 /dev/video{idx1}")
-        cap0.release()
+        if cap2: cap2.release()
+        return
+    if cap2 is None:
+        print(f"错误: 无法打开摄像头 /dev/video{idx2}")
+        cap1.release()
         return
 
-    # 确保保存目录存在
-    CAM0_DIR.mkdir(parents=True, exist_ok=True)
-    CAM1_DIR.mkdir(parents=True, exist_ok=True)
+    cam1_dir.mkdir(parents=True, exist_ok=True)
+    cam2_dir.mkdir(parents=True, exist_ok=True)
 
-    # 找到下一个可用编号
-    existing = set()
-    for p in CAM0_DIR.glob("*.png"):
-        existing.add(p.stem)
-    count = 0
-    while f"{count:04d}" in existing:
-        count += 1
-
-    W, H = 640, 480
+    count = next_count(cam1_dir)
     saved = 0
+    H, W = args.height, args.width
 
     print(f"就绪。下次保存从 {count:04d}.png 开始\n")
 
     try:
         while True:
-            ret0, frame0 = cap0.read()
             ret1, frame1 = cap1.read()
+            ret2, frame2 = cap2.read()
 
-            if not ret0 or frame0 is None:
-                frame0 = np.zeros((H, W, 3), dtype=np.uint8)
-                cv2.putText(frame0, "No Signal", (50, H // 2),
-                            cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+            raw1, raw2 = frame1, frame2  # keep original for saving
+
             if not ret1 or frame1 is None:
-                frame1 = np.zeros((H, W, 3), dtype=np.uint8)
-                cv2.putText(frame1, "No Signal", (50, H // 2),
+                disp1 = np.zeros((H, W, 3), dtype=np.uint8)
+                cv2.putText(disp1, "No Signal", (50, H // 2),
                             cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+                found1 = False
+            else:
+                found1, disp1 = find_and_draw_corners(frame1, args.pattern_size)
 
-            # 标签
-            cv2.putText(frame0, f"cam0 ({cam0_info['name'][:15]})", (10, 25),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 1)
-            cv2.putText(frame1, f"cam1 ({cam1_info['name'][:15]})", (10, 25),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 1)
-            cv2.putText(frame0, f"Saved: {saved}", (10, 55),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
-            cv2.putText(frame1, f"Saved: {saved}", (10, 55),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
+            if not ret2 or frame2 is None:
+                disp2 = np.zeros((H, W, 3), dtype=np.uint8)
+                cv2.putText(disp2, "No Signal", (50, H // 2),
+                            cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+                found2 = False
+            else:
+                found2, disp2 = find_and_draw_corners(frame2, args.pattern_size)
 
-            display = cv2.hconcat([frame0, frame1])
+            both_ok = found1 and found2
+
+            cv2.putText(disp1, f"cam1 /dev/video{idx1}  saved: {saved}",
+                        (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 1)
+            status1 = "OK" if found1 else "NO BOARD"
+            cv2.putText(disp1, f"[{status1}]", (10, 48),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0) if found1 else (0, 0, 255), 1)
+
+            cv2.putText(disp2, f"cam2 /dev/video{idx2}  saved: {saved}",
+                        (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 1)
+            status2 = "OK" if found2 else "NO BOARD"
+            cv2.putText(disp2, f"[{status2}]", (10, 48),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0) if found2 else (0, 0, 255), 1)
+
+            display = cv2.hconcat([disp1, disp2])
+            if both_ok:
+                cv2.putText(display, "BOTH OK", (W // 2 - 40, H - 20),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2, cv2.LINE_AA)
+
             cv2.imshow("Stereo Calib Capture | s=save  q=quit", display)
 
             key = cv2.waitKey(1) & 0xFF
@@ -165,9 +161,10 @@ def main():
                 break
             elif key == ord("s"):
                 fname = f"{count:04d}.png"
-                cv2.imwrite(str(CAM0_DIR / fname), frame0)
-                cv2.imwrite(str(CAM1_DIR / fname), frame1)
-                print(f"[{saved+1}] 已保存: {fname}")
+                cv2.imwrite(str(cam1_dir / fname), raw1)
+                cv2.imwrite(str(cam2_dir / fname), raw2)
+                tag = " [BOTH OK]" if both_ok else ""
+                print(f"[{saved+1}] 已保存: {fname}{tag}")
                 count += 1
                 saved += 1
 
@@ -178,8 +175,8 @@ def main():
     except KeyboardInterrupt:
         print("\n用户中断")
     finally:
-        cap0.release()
         cap1.release()
+        cap2.release()
         cv2.destroyAllWindows()
         print(f"共采集 {saved} 对图片。资源已释放。")
 
